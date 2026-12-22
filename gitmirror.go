@@ -6,7 +6,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,7 +17,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/dustin/gitmirror/internal/mirror"
 )
 
 var (
@@ -40,7 +42,6 @@ type commandRequest struct {
 }
 
 var reqch = make(chan commandRequest, 100)
-var updates = map[string]time.Time{}
 
 func exists(path string) bool {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -100,24 +101,15 @@ func runCommands(w http.ResponseWriter, bg bool,
 	}
 }
 
-func shouldRun(path string, after time.Time) bool {
-	if path == "/tmp" {
-		return true
-	}
-	lastRun := updates[path]
-	return lastRun.Before(after)
-}
-
-func didRun(path string, t time.Time) {
-	updates[path] = t
-}
-
+// pathRunner serially runs the requests for a single path, so the time
+// of the last run is its own and needs no locking.
 func pathRunner(ch chan commandRequest) {
+	var lastRun time.Time
 	for r := range ch {
-		if shouldRun(r.abspath, r.after) {
+		if lastRun.Before(r.after) {
 			t := time.Now()
 			runCommands(r.w, r.bg, r.abspath, r.cmds)
-			didRun(r.abspath, t)
+			lastRun = t
 		} else {
 			log.Printf("Skipping redundant update: %v", r.abspath)
 			if !r.bg {
@@ -153,9 +145,9 @@ func queueCommand(w http.ResponseWriter, bg bool,
 	return req.ch
 }
 
-func updateGit(ctx context.Context, w http.ResponseWriter, section string, bg bool, payload []byte) bool {
+func updateGit(ctx context.Context, w http.ResponseWriter, p mirror.Path, bg bool, payload []byte) bool {
 
-	abspath := filepath.Join(*thePath, section)
+	abspath := p.In(*thePath)
 
 	if !exists(abspath) {
 		if !bg {
@@ -177,76 +169,52 @@ func updateGit(ctx context.Context, w http.ResponseWriter, section string, bg bo
 	return <-queueCommand(w, bg, abspath, cmds)
 }
 
-func getPath(req *http.Request) string {
-	if qp := req.URL.Query().Get("name"); qp != "" {
-		return filepath.Clean(qp)
+// getMirrorPath parses the mirror path a request addresses, from ?name=
+// if present and from the URL path otherwise.
+//
+// One leading and one trailing "/" are dropped from either source, as
+// older versions accepted "/foo.git/" as a URL path and "/foo.git" as a
+// name (webhook URLs are often pasted with a trailing slash).
+func getMirrorPath(req *http.Request) (mirror.Path, error) {
+	raw := req.URL.Query().Get("name")
+	if raw == "" {
+		raw = req.URL.Path
 	}
-	return filepath.Clean(filepath.FromSlash(req.URL.Path))[1:]
+	raw = strings.TrimPrefix(raw, "/")
+	raw = strings.TrimSuffix(raw, "/")
+	return mirror.ParsePath(raw)
 }
 
-func createRepo(ctx context.Context, w http.ResponseWriter, section string,
-	bg bool, payload []byte) {
-
-	p := struct {
-		Repository struct {
-			Owner   interface{}
-			Private bool
-			Name    string
-		}
-	}{}
-
-	err := json.Unmarshal(payload, &p)
-	if err != nil {
-		log.Printf("Error unmarshalling data: %v", err)
-		http.Error(w, "Error parsing JSON", http.StatusInternalServerError)
-		return
-	}
-
-	var ownerName string
-	switch i := p.Repository.Owner.(type) {
-	case string:
-		ownerName = i
-	case map[string]interface{}:
-		if x, ok := i["login"]; ok {
-			ownerName = fmt.Sprintf("%v", x)
-		} else {
-			ownerName = fmt.Sprintf("%v", i["name"])
-		}
-	}
-
-	repo := fmt.Sprintf("%v://github.com/%v/%v.git",
-		*proto, ownerName, p.Repository.Name)
-	if p.Repository.Private {
-		repo = fmt.Sprintf("git@github.com:%v/%v.git",
-			ownerName, p.Repository.Name)
-	}
+func createRepo(ctx context.Context, w http.ResponseWriter, p mirror.Path,
+	bg bool, src mirror.GitHubRepo) {
 
 	if bg {
 		ctx = context.Background()
 		w.WriteHeader(201)
 	}
-	abspath := filepath.Join(*thePath, section)
+	abspath := p.In(*thePath)
 	os.Mkdir(abspath, os.ModePerm)
 	cmds := []*exec.Cmd{
-		exec.CommandContext(ctx, *git, "clone", "--mirror", "--bare", repo, abspath),
+		exec.CommandContext(ctx, *git, "clone", "--mirror", "--bare", "--",
+			src.CloneURL(*proto), abspath),
 		exec.Command(filepath.Join(abspath, "hooks/post-fetch")),
 		exec.Command(filepath.Join(*thePath, "bin/post-fetch")),
 	}
 	queueCommand(w, true, abspath, cmds)
 }
 
-func doUpdate(ctx context.Context, w http.ResponseWriter, path string,
+func doUpdate(ctx context.Context, w http.ResponseWriter, p mirror.Path,
 	bg bool, payload []byte) {
 	if bg {
-		go updateGit(context.Background(), w, path, bg, payload)
+		go updateGit(context.Background(), w, p, bg, payload)
 		w.WriteHeader(201)
 	} else {
-		updateGit(ctx, w, path, bg, payload)
+		updateGit(ctx, w, p, bg, payload)
 	}
 }
 
-func handleGet(w http.ResponseWriter, req *http.Request, bg bool) {
-	doUpdate(req.Context(), w, getPath(req), bg, nil)
+func handleGet(w http.ResponseWriter, req *http.Request, p mirror.Path, bg bool) {
+	doUpdate(req.Context(), w, p, bg, nil)
 }
 
 // parseForm parses an HTTP POST form from an io.Reader.
@@ -270,7 +238,7 @@ func checkHMAC(h hash.Hash, sig string) bool {
 		[]byte(got), []byte(sig)) == 1
 }
 
-func handlePost(w http.ResponseWriter, req *http.Request, bg bool) {
+func handlePost(w http.ResponseWriter, req *http.Request, p mirror.Path, bg bool) {
 	// We're teeing the form parsing into a sha1 HMAC so we can
 	// authenticate what we actually parsed (if we *secret is set,
 	// anyway)
@@ -288,13 +256,18 @@ func handlePost(w http.ResponseWriter, req *http.Request, bg bool) {
 		return
 	}
 
-	path := getPath(req)
-
-	if exists(filepath.Join(*thePath, path)) {
-		doUpdate(req.Context(), w, path, bg, b)
-	} else {
-		createRepo(req.Context(), w, path, bg, b)
+	if exists(p.In(*thePath)) {
+		doUpdate(req.Context(), w, p, bg, b)
+		return
 	}
+
+	src, err := mirror.ParseGitHubRepo(b)
+	if err != nil {
+		log.Printf("Rejecting create of %v: %v", p, err)
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	createRepo(req.Context(), w, p, bg, src)
 }
 
 func handleReq(w http.ResponseWriter, req *http.Request) {
@@ -302,19 +275,40 @@ func handleReq(w http.ResponseWriter, req *http.Request) {
 
 	log.Printf("Handling %v %v", req.Method, req.URL.Path)
 
+	var handle func(http.ResponseWriter, *http.Request, mirror.Path, bool)
 	switch req.Method {
 	case "GET":
-		handleGet(w, req, backgrounded)
+		handle = handleGet
 	case "POST":
-		handlePost(w, req, backgrounded)
+		handle = handlePost
 	default:
 		http.Error(w, "Method not allowed",
 			http.StatusMethodNotAllowed)
+		return
 	}
+
+	// Every path into the filesystem goes through here, so a request
+	// that doesn't name a valid mirror path stops before any handler.
+	p, err := getMirrorPath(req)
+	if err != nil {
+		log.Printf("Rejecting %v %v: %v", req.Method, req.URL, err)
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+
+	handle(w, req, p, backgrounded)
 }
 
 func main() {
 	flag.Parse()
+
+	// An absolute root makes every mirror path start with "/", so no
+	// component can be read as an option by git or a hook.
+	abs, err := filepath.Abs(*thePath)
+	if err != nil {
+		log.Fatalf("Resolving -dir %q: %v", *thePath, err)
+	}
+	*thePath = abs
 
 	log.SetFlags(log.Lmicroseconds)
 

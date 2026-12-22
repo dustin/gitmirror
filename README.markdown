@@ -63,6 +63,23 @@ Now you'll either get an http 200 or 500 depending on whether it was
 successful along with the contents of stdout and stderr so you can see
 what happened.
 
+The mirror is named by the URL path, or by a `name` query parameter
+if you give one (`curl 'http://localhost:8124/?name=gitmirror.git'`).
+Either way, once a single leading and trailing `/` are dropped, it
+must be one or more `/`-separated components, none of which may be
+empty, `.` or `..`, or contain `\` or control characters.
+That rule is what keeps a request inside `-dir`; anything else gets an
+http 400.
+
+## Security
+
+**GET requests are not authenticated.**  Anyone who can reach
+gitmirror can trigger a sync (and with it your `post-fetch` hooks) of
+any mirror under `-dir`.  The `-secret` flag only authenticates POSTs
+(github's `X-Hub-Signature`), which are also what create new mirrors.
+If that matters to you, don't expose gitmirror directly; put it behind
+something that restricts who can reach it.
+
 ## Productionalizing
 
 I've got a sample [launchd][launchd] `.plist` file in the `support`
